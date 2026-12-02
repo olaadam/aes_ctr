@@ -50,8 +50,8 @@ int main(int argc, char **argv)
     int runs = argc > 2 ? atoi(argv[2]) : 5;
     const char *csv_path = argc > 3 ? argv[3] : "results/gpu_opencl_batch_c.csv";
     static const size_t batches_mib[] = {1, 4, 16, 64, 256};
-    static const c01_gpu_mem mems[] = {C01_GPU_COPY, C01_GPU_ZEROCOPY};
-    static const char *mem_names[] = {"copy", "zerocopy"};
+    static const c01_gpu_mem mems[] = {C01_GPU_COPY, C01_GPU_COPY_OVERLAP, C01_GPU_ZEROCOPY};
+    static const char *mem_names[] = {"copy", "overlap", "zerocopy"};
     size_t n = size_mib * MiB, i;
     unsigned char key[16], ctr[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 0, 0, 0};
     unsigned char *in, *out;
@@ -100,7 +100,7 @@ int main(int argc, char **argv)
                      "gbps_kernel,gbps_total,gbps_wall,zero_copy_batches,batches,cache_state\n");
     }
 
-    for (mi = 0; mi < 2; ++mi) {
+    for (mi = 0; mi < 3; ++mi) {
         for (i = 0; i < sizeof(batches_mib) / sizeof(batches_mib[0]); ++i) {
             size_t b = batches_mib[i] * MiB;
             c01_gpu_times tm;
@@ -122,7 +122,8 @@ int main(int argc, char **argv)
                     t[r - 1] = total;
                     w[r - 1] = wall;
                     if (csv != NULL) {
-                        fprintf(csv, "gpu-opencl-sync,%s,%zu,%zu,%d,%.6f,%.6f,%.6f,%.6f,%.6f,%.3f,%.3f,%.3f,%d,%d,mem\n",
+                        fprintf(csv, "%s,%s,%zu,%zu,%d,%.6f,%.6f,%.6f,%.6f,%.6f,%.3f,%.3f,%.3f,%d,%d,mem\n",
+                                mems[mi] == C01_GPU_COPY_OVERLAP ? "gpu-opencl-overlap" : "gpu-opencl-sync",
                                 mem_names[mi], n, b, r, tm.h2d, tm.kernel, tm.d2h, total, wall,
                                 (double)n / tm.kernel / 1e9, (double)n / total / 1e9, (double)n / wall / 1e9,
                                 tm.zero_copy_batches, tm.batches);

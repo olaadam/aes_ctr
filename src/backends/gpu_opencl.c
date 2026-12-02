@@ -14,6 +14,7 @@ struct c01_gpu {
     cl_device_id device;
     cl_context context;
     cl_command_queue queue;
+    cl_command_queue queue2;
     cl_program program;
     cl_kernel kernel;
     cl_mem te0;
@@ -138,6 +139,10 @@ c01_gpu *c01_gpu_create(void)
     if (err != CL_SUCCESS) {
         goto fail;
     }
+    g->queue2 = clCreateCommandQueueWithProperties(g->context, g->device, props, &err);
+    if (err != CL_SUCCESS) {
+        goto fail;
+    }
 
     src = read_file(C01_GPU_KERNEL_PATH, &src_len);
     if (src == NULL) {
@@ -183,6 +188,7 @@ void c01_gpu_destroy(c01_gpu *g)
     if (g->te0) clReleaseMemObject(g->te0);
     if (g->kernel) clReleaseKernel(g->kernel);
     if (g->program) clReleaseProgram(g->program);
+    if (g->queue2) clReleaseCommandQueue(g->queue2);
     if (g->queue) clReleaseCommandQueue(g->queue);
     if (g->context) clReleaseContext(g->context);
     free(g);
@@ -209,6 +215,92 @@ static uint64_t load_be64(const unsigned char *p)
         v = (v << 8) | p[i];
     }
     return v;
+}
+
+static cl_int set_args(c01_gpu *g, cl_mem in, cl_mem out, cl_ulong len, cl_ulong off,
+                       cl_ulong hi, cl_ulong lo, cl_mem rk)
+{
+    cl_int err = clSetKernelArg(g->kernel, 0, sizeof(cl_mem), &in);
+    err |= clSetKernelArg(g->kernel, 1, sizeof(cl_mem), &out);
+    err |= clSetKernelArg(g->kernel, 2, sizeof(cl_ulong), &len);
+    err |= clSetKernelArg(g->kernel, 3, sizeof(cl_ulong), &off);
+    err |= clSetKernelArg(g->kernel, 4, sizeof(cl_ulong), &hi);
+    err |= clSetKernelArg(g->kernel, 5, sizeof(cl_ulong), &lo);
+    err |= clSetKernelArg(g->kernel, 6, sizeof(cl_mem), &rk);
+    err |= clSetKernelArg(g->kernel, 7, sizeof(cl_mem), &g->te0);
+    err |= clSetKernelArg(g->kernel, 8, sizeof(cl_mem), &g->sbox);
+    return err;
+}
+
+/* Czeka na koniec partii z danego slotu, dolicza jej czasy i zwalnia zdarzenia. */
+static cl_int finish_slot(cl_event ev[3], c01_gpu_times *times)
+{
+    cl_int err = CL_SUCCESS;
+    int i;
+
+    if (ev[2] != NULL) {
+        err = clWaitForEvents(1, &ev[2]);
+        if (err == CL_SUCCESS && times != NULL) {
+            times->h2d += event_seconds(ev[0]);
+            times->kernel += event_seconds(ev[1]);
+            times->d2h += event_seconds(ev[2]);
+            times->batches++;
+        }
+    }
+    for (i = 0; i < 3; ++i) {
+        if (ev[i] != NULL) clReleaseEvent(ev[i]);
+        ev[i] = NULL;
+    }
+    return err;
+}
+
+/*
+Podwójne buforowanie: partia k idzie do slotu k % 2 (własna kolejka i bufory).
+Przed użyciem slotu czekamy tylko na partię k - 2, więc partia k - 1 w drugiej kolejce
+może w tym czasie liczyć się albo kopiować.
+*/
+static cl_int run_overlap(c01_gpu *g, cl_mem rk, uint64_t hi, uint64_t lo, const unsigned char *input,
+                          unsigned char *output, size_t length, size_t batch, size_t cap, c01_gpu_times *times)
+{
+    cl_command_queue q[2];
+    cl_mem d_in[2] = {NULL, NULL}, d_out[2] = {NULL, NULL};
+    cl_event ev[2][3] = {{NULL, NULL, NULL}, {NULL, NULL, NULL}};
+    cl_int err = CL_SUCCESS, e;
+    size_t pos;
+    int s, i;
+
+    q[0] = g->queue;
+    q[1] = g->queue2;
+    for (i = 0; i < 2 && err == CL_SUCCESS; ++i) {
+        d_in[i] = clCreateBuffer(g->context, CL_MEM_READ_ONLY, cap, NULL, &err);
+        if (err == CL_SUCCESS) {
+            d_out[i] = clCreateBuffer(g->context, CL_MEM_WRITE_ONLY, cap, NULL, &err);
+        }
+    }
+    for (pos = 0, s = 0; err == CL_SUCCESS && pos < length; pos += batch, s ^= 1) {
+        size_t m = length - pos < batch ? length - pos : batch;
+        size_t global = ((m + 15) / 16 + LOCAL_SIZE - 1) / LOCAL_SIZE * LOCAL_SIZE;
+        size_t local = LOCAL_SIZE;
+
+        err = finish_slot(ev[s], times);
+        if (err != CL_SUCCESS) break;
+        err = clEnqueueWriteBuffer(q[s], d_in[s], CL_FALSE, 0, m, input + pos, 0, NULL, &ev[s][0]);
+        err |= set_args(g, d_in[s], d_out[s], m, pos / 16, hi, lo, rk);
+        err |= clEnqueueNDRangeKernel(q[s], g->kernel, 1, NULL, &global, &local, 0, NULL, &ev[s][1]);
+        err |= clEnqueueReadBuffer(q[s], d_out[s], CL_FALSE, 0, m, output + pos, 0, NULL, &ev[s][2]);
+        err |= clFlush(q[s]);
+    }
+    for (i = 0; i < 2; ++i) {
+        e = clFinish(q[i]);
+        if (err == CL_SUCCESS) err = e;
+    }
+    for (i = 0; i < 2; ++i) {
+        e = finish_slot(ev[i], times);
+        if (err == CL_SUCCESS) err = e;
+        if (d_out[i]) clReleaseMemObject(d_out[i]);
+        if (d_in[i]) clReleaseMemObject(d_in[i]);
+    }
+    return err;
 }
 
 c01_ctr_status c01_gpu_aes128_ctr(
@@ -278,6 +370,12 @@ c01_ctr_status c01_gpu_aes128_ctr_mem(
     expand_key(key, rk_words);
     rk = clCreateBuffer(g->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(rk_words), rk_words, &err);
     if (err != CL_SUCCESS) goto cleanup;
+    if (mem == C01_GPU_COPY_OVERLAP) {
+        if (run_overlap(g, rk, hi, lo, input, output, length, batch, cap, times) == CL_SUCCESS) {
+            status = C01_CTR_OK;
+        }
+        goto cleanup;
+    }
     if (mem == C01_GPU_COPY) {
         d_in = clCreateBuffer(g->context, CL_MEM_READ_ONLY, cap, NULL, &err);
         if (err != CL_SUCCESS) goto cleanup;
@@ -308,15 +406,7 @@ c01_ctr_status c01_gpu_aes128_ctr_mem(
             }
         }
         if (err != CL_SUCCESS) goto cleanup;
-        err |= clSetKernelArg(g->kernel, 0, sizeof(cl_mem), &d_in);
-        err |= clSetKernelArg(g->kernel, 1, sizeof(cl_mem), &d_out);
-        err |= clSetKernelArg(g->kernel, 2, sizeof(cl_ulong), &len_arg);
-        err |= clSetKernelArg(g->kernel, 3, sizeof(cl_ulong), &off_arg);
-        err |= clSetKernelArg(g->kernel, 4, sizeof(cl_ulong), &hi_arg);
-        err |= clSetKernelArg(g->kernel, 5, sizeof(cl_ulong), &lo_arg);
-        err |= clSetKernelArg(g->kernel, 6, sizeof(cl_mem), &rk);
-        err |= clSetKernelArg(g->kernel, 7, sizeof(cl_mem), &g->te0);
-        err |= clSetKernelArg(g->kernel, 8, sizeof(cl_mem), &g->sbox);
+        err |= set_args(g, d_in, d_out, len_arg, off_arg, hi_arg, lo_arg, rk);
         err |= clEnqueueNDRangeKernel(g->queue, g->kernel, 1, NULL, &global, &local, 0, NULL, &ev[1]);
         if (mem == C01_GPU_COPY) {
             err |= clEnqueueReadBuffer(g->queue, d_out, CL_TRUE, 0, m, output + pos, 0, NULL, &ev[2]);

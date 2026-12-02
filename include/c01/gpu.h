@@ -10,7 +10,8 @@ typedef struct c01_gpu c01_gpu;
 
 typedef enum {
     C01_GPU_COPY = 0,
-    C01_GPU_ZEROCOPY
+    C01_GPU_ZEROCOPY,
+    C01_GPU_COPY_OVERLAP
 } c01_gpu_mem;
 
 typedef struct {
@@ -46,7 +47,10 @@ c01_ctr_status c01_gpu_aes128_ctr(
 /*
 Jak wyżej, z wyborem sposobu przekazania danych:
 C01_GPU_COPY     - jawne kopiowanie do buforów GPU i z powrotem,
-C01_GPU_ZEROCOPY - bufory CL_MEM_USE_HOST_PTR na pamięci hosta, wynik odczytywany przez mapowanie.
+C01_GPU_ZEROCOPY - bufory CL_MEM_USE_HOST_PTR na pamięci hosta, wynik odczytywany przez mapowanie,
+C01_GPU_COPY_OVERLAP - kopiowanie z podwójnym buforowaniem: dwie kolejki i dwa komplety buforów,
+                   transfery jednej partii nakładają się na jądro drugiej (sumy czasów zdarzeń
+                   mogą przekraczać czas zegarowy).
 Prawdziwy zero-copy na Intel wymaga bufora wyrównanego do 4096 B; inaczej sterownik kopiuje po cichu
 (times->zero_copy_batches mówi, w ilu partiach mapowanie zwróciło wskaźnik hosta).
 */
