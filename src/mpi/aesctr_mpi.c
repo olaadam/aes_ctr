@@ -8,11 +8,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 static void usage(FILE *f)
 {
-    fprintf(f, "Usage: aesctr_mpi <in> <out> --key <32-hex> --ctr <32-hex> "
-               "--buf <bytes> --mode {serial|omp}\n");
+    fprintf(f, "Usage: mpiexec -n <ranks> aesctr <in> <out> --key <32-hex> --ctr <32-hex> "
+               "--buf <bytes> --mode mpi [--cpu-mode {serial|omp}] [--runs <n> "
+               "--raw-csv <file> --summary-csv <file>]\n");
 }
 
 static int parse_hex(const char *s, unsigned char *out, size_t n)
@@ -46,6 +48,50 @@ static int parse_size(const char *s, uint64_t *out)
     return 1;
 }
 
+static int parse_runs(const char *s, int *out)
+{
+    char *end = NULL;
+    unsigned long value;
+    errno = 0;
+    value = strtoul(s, &end, 10);
+    if (errno || end == s || *end || value < 1 || value > 100) return 0;
+    *out = (int)value;
+    return 1;
+}
+
+static int compare_double(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+static double median_copy(const double *values, int count)
+{
+    double *copy = (double *)malloc((size_t)count * sizeof(*copy));
+    double result;
+    if (!copy) return 0.0;
+    memcpy(copy, values, (size_t)count * sizeof(*copy));
+    qsort(copy, (size_t)count, sizeof(*copy), compare_double);
+    result = count % 2 ? copy[count / 2] : (copy[count / 2 - 1] + copy[count / 2]) / 2.0;
+    free(copy);
+    return result;
+}
+
+static FILE *open_csv_append(const char *path, const char *header)
+{
+    FILE *f;
+    long end;
+    if (!path) return NULL;
+    f = fopen(path, "a+");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0 || (end = ftell(f)) < 0) {
+        fclose(f);
+        return NULL;
+    }
+    if (end == 0) fprintf(f, "%s\n", header);
+    return f;
+}
+
 /* Add a global block index to a 128-bit big-endian CTR value. */
 static int counter_add_blocks(const unsigned char start[16], uint64_t blocks,
                               unsigned char result[16])
@@ -67,11 +113,13 @@ static void mpi_fail(int rank, const char *what, int code)
     MPI_Abort(MPI_COMM_WORLD, code ? code : 1);
 }
 
-int main(int argc, char **argv)
+int c01_aesctr_mpi_main(int argc, char **argv)
 {
-    int rank, ranks, i, valid = 1, mode = 0, all_valid;
+    int rank, ranks, i, valid = 1, mode = 0, all_valid, runs = 1, run;
+    int mpi_mode_selected = 0;
     const char *input_path = NULL, *output_path = NULL, *key_hex = NULL, *ctr_hex = NULL;
-    const char *mode_text = NULL;
+    const char *raw_csv_path = NULL, *summary_csv_path = NULL;
+    const char *mode_text = NULL, *cpu_mode_text = NULL;
     unsigned char key[16] = {0}, ctr0[16] = {0}, last_ctr[16];
     uint64_t buffer_size = 0, wire_buffer_size = 0;
     uint64_t total_blocks, local_blocks, first_block, quotient, remainder;
@@ -83,6 +131,7 @@ int main(int argc, char **argv)
     double pipeline_start, pipeline_local, pipeline_max;
     double read_seconds = 0, crypto_seconds = 0, write_seconds = 0;
     double phase[3], phase_max[3];
+    double *pipeline_samples = NULL, *read_samples = NULL, *crypto_samples = NULL, *write_samples = NULL;
     int io_error = MPI_SUCCESS;
 
     MPI_Init(&argc, &argv);
@@ -100,15 +149,26 @@ int main(int argc, char **argv)
             else if (!strcmp(argv[i], "--buf")) {
                 if (!parse_size(argv[++i], &buffer_size)) valid = 0;
             } else if (!strcmp(argv[i], "--mode")) mode_text = argv[++i];
+            else if (!strcmp(argv[i], "--cpu-mode")) cpu_mode_text = argv[++i];
+            else if (!strcmp(argv[i], "--runs")) {
+                if (!parse_runs(argv[++i], &runs)) valid = 0;
+            } else if (!strcmp(argv[i], "--raw-csv")) raw_csv_path = argv[++i];
+            else if (!strcmp(argv[i], "--summary-csv")) summary_csv_path = argv[++i];
             else valid = 0;
         }
         if (!key_hex || !ctr_hex || !mode_text ||
             !parse_hex(key_hex, key, sizeof(key)) || !parse_hex(ctr_hex, ctr0, sizeof(ctr0)))
             valid = 0;
-        if (mode_text && !strcmp(mode_text, "serial")) mode = 0;
-        else if (mode_text && !strcmp(mode_text, "omp")) mode = 1;
+        if (mode_text && !strcmp(mode_text, "mpi")) mpi_mode_selected = 1;
+        else if (mode_text && !strcmp(mode_text, "serial")) mode = 0; /* legacy benchmark CLI */
+        else if (mode_text && !strcmp(mode_text, "omp")) mode = 1;    /* legacy benchmark CLI */
         else valid = 0;
+        if (cpu_mode_text && !strcmp(cpu_mode_text, "serial")) mode = 0;
+        else if (cpu_mode_text && !strcmp(cpu_mode_text, "omp")) mode = 1;
+        else if (cpu_mode_text) valid = 0;
+        if (cpu_mode_text && !mpi_mode_selected) valid = 0;
         if (input_path && output_path && !strcmp(input_path, output_path)) valid = 0;
+        if ((raw_csv_path == NULL) != (summary_csv_path == NULL)) valid = 0;
     }
     MPI_Allreduce(&valid, &all_valid, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     if (!all_valid) {
@@ -130,6 +190,16 @@ int main(int argc, char **argv)
     MPI_Reduce(&distribution_local, &distribution_max, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     buffer_size = wire_buffer_size;
 
+    pipeline_samples = (double *)calloc((size_t)runs, sizeof(double));
+    read_samples = (double *)calloc((size_t)runs, sizeof(double));
+    crypto_samples = (double *)calloc((size_t)runs, sizeof(double));
+    write_samples = (double *)calloc((size_t)runs, sizeof(double));
+    if (!pipeline_samples || !read_samples || !crypto_samples || !write_samples)
+        mpi_fail(rank, "cannot allocate benchmark samples", 2);
+
+    for (run = -1; run < runs; ++run) {
+    read_seconds = crypto_seconds = write_seconds = 0.0;
+    done = 0;
     pipeline_start = MPI_Wtime();
     if (MPI_File_open(MPI_COMM_WORLD, input_path, MPI_MODE_RDONLY, MPI_INFO_NULL, &in_file) != MPI_SUCCESS)
         mpi_fail(rank, "cannot open input", 1);
@@ -220,15 +290,61 @@ int main(int argc, char **argv)
 
     if (rank == 0) {
         double gbps = pipeline_max > 0 ? (double)file_size / pipeline_max / 1e9 : 0;
-        printf("MPI ranks: %d, buffer: %" PRIu64 " B, file: %" PRIu64 " B, mode: %s\n",
-               ranks, buffer_size, (uint64_t)file_size, mode ? "OpenMP" : "serial");
-        printf("Effective per-rank chunk buffer: %" PRIu64 " B\n", cap);
-        printf("Config distribution (MPI_Bcast): %.6f s\n", distribution_max);
-        printf("Data distribution/read (MPI_File_read_at, max rank): %.6f s\n", phase_max[0]);
-        printf("Pipeline max-rank time: %.6f s (%.4f GB/s)\n", pipeline_max, gbps);
-        printf("Max-rank stages: read %.6f s, crypto %.6f s, write %.6f s\n",
-               phase_max[0], phase_max[1], phase_max[2]);
+        if (run >= 0) {
+            pipeline_samples[run] = pipeline_max;
+            read_samples[run] = phase_max[0];
+            crypto_samples[run] = phase_max[1];
+            write_samples[run] = phase_max[2];
+            printf("Run %d/%d: file %" PRIu64 " B, ranks %d, buffer %" PRIu64 " B, %s, %.6f s (%.4f GB/s)\n",
+                   run + 1, runs, (uint64_t)file_size, ranks, buffer_size,
+                   mode ? "OpenMP" : "serial", pipeline_max, gbps);
+        } else {
+            printf("Warm-up: file %" PRIu64 " B, ranks %d, buffer %" PRIu64 " B\n",
+                   (uint64_t)file_size, ranks, buffer_size);
+        }
     }
+    }
+
+    if (rank == 0) {
+        double mean = 0.0, sum_squared = 0.0, stddev, median, gbps;
+        FILE *raw_csv = NULL, *summary_csv = NULL;
+        for (run = 0; run < runs; ++run) mean += pipeline_samples[run];
+        mean /= (double)runs;
+        for (run = 0; run < runs; ++run) {
+            double delta = pipeline_samples[run] - mean;
+            sum_squared += delta * delta;
+        }
+        stddev = runs > 1 ? sqrt(sum_squared / (double)(runs - 1)) : 0.0;
+        median = median_copy(pipeline_samples, runs);
+        gbps = median > 0 ? (double)file_size / median / 1e9 : 0.0;
+        printf("Summary: file %" PRIu64 " B, ranks %d, buffer %" PRIu64 " B, %s, "
+               "median %.6f s, mean %.6f s, stddev %.6f s, %.4f GB/s\n",
+               (uint64_t)file_size, ranks, buffer_size, mode ? "OpenMP" : "serial",
+               median, mean, stddev, gbps);
+        if (raw_csv_path) {
+            raw_csv = open_csv_append(raw_csv_path,
+                "FileSizeBytes,Ranks,Mode,BufferBytes,Run,PipelineSeconds,ThroughputGBps,ConfigBroadcastSeconds,ReadSeconds,CryptoSeconds,WriteSeconds");
+            summary_csv = open_csv_append(summary_csv_path,
+                "FileSizeBytes,Ranks,Mode,BufferBytes,Runs,MedianPipelineSeconds,MeanPipelineSeconds,StdDevPipelineSeconds,MedianThroughputGBps,ConfigBroadcastSeconds,MedianReadSeconds,MedianCryptoSeconds,MedianWriteSeconds");
+            if (!raw_csv || !summary_csv) mpi_fail(rank, "cannot open benchmark CSV output", 2);
+            for (run = 0; run < runs; ++run) {
+                double sample_gbps = pipeline_samples[run] > 0
+                    ? (double)file_size / pipeline_samples[run] / 1e9 : 0.0;
+                fprintf(raw_csv, "%" PRIu64 ",%d,%s,%" PRIu64 ",%d,%.9f,%.6f,%.9f,%.9f,%.9f,%.9f\n",
+                        (uint64_t)file_size, ranks, mode ? "openmp" : "serial", buffer_size,
+                        run + 1, pipeline_samples[run], sample_gbps, distribution_max,
+                        read_samples[run], crypto_samples[run], write_samples[run]);
+            }
+            fprintf(summary_csv, "%" PRIu64 ",%d,%s,%" PRIu64 ",%d,%.9f,%.9f,%.9f,%.6f,%.9f,%.9f,%.9f,%.9f\n",
+                    (uint64_t)file_size, ranks, mode ? "openmp" : "serial", buffer_size,
+                    runs, median, mean, stddev, gbps, distribution_max,
+                    median_copy(read_samples, runs), median_copy(crypto_samples, runs),
+                    median_copy(write_samples, runs));
+            fclose(raw_csv);
+            fclose(summary_csv);
+        }
+    }
+    free(pipeline_samples); free(read_samples); free(crypto_samples); free(write_samples);
     MPI_Finalize();
     return 0;
 }

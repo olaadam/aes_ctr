@@ -1,4 +1,5 @@
 #include "aes_ctr.h"
+#include "cpu_pipeline.h"
 
 #include <errno.h>
 #include <stdint.h>
@@ -8,6 +9,9 @@
 
 #ifdef C01_HAVE_GPU
 #include "c01/gpu.h"
+#endif
+#ifdef C01_HAVE_MPI
+int c01_aesctr_mpi_main(int argc, char **argv);
 #endif
 
 #ifdef _WIN32
@@ -84,6 +88,13 @@ int main(int argc, char **argv)
     int counter_exhausted = 0;
     int result = 1;
     int i;
+#ifdef C01_HAVE_MPI
+    /* All ranks enter the same program; MPI owns parsing and collective I/O. */
+    for (i = 3; i + 1 < argc; ++i) {
+        if (!strcmp(argv[i], "--mode") && !strcmp(argv[i + 1], "mpi"))
+            return c01_aesctr_mpi_main(argc, argv);
+    }
+#endif
 #ifdef C01_HAVE_GPU
     c01_gpu *gpu = NULL;
     c01_gpu_mem gpu_mem_mode = C01_GPU_COPY;
@@ -113,7 +124,12 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "gpu")) selected = MODE_GPU;
 #endif
     else if (!strcmp(mode, "mpi") || !strcmp(mode, "gpu")) {
-        fprintf(stderr, "Mode '%s' is not available in this CPU executable\n", mode); return 2;
+#ifdef C01_HAVE_MPI
+        fprintf(stderr, "MPI mode must be built with C01_ENABLE_MPI and launched via mpiexec\n");
+#else
+        fprintf(stderr, "Mode '%s' is not available in this build\n", mode);
+#endif
+        return 2;
     } else { fprintf(stderr, "Unknown mode: %s\n", mode); usage(stderr); return 2; }
     if (strcmp(gpu_mem, "copy") && strcmp(gpu_mem, "zerocopy")) {
         fprintf(stderr, "Invalid --gpu-mem (expected copy or zerocopy)\n"); return 2;
@@ -130,6 +146,12 @@ int main(int argc, char **argv)
     if (!input) { perror(input_path); goto cleanup; }
     output = fopen(output_path, "wb");
     if (!output) { perror(output_path); goto cleanup; }
+    if (selected != MODE_GPU) {
+        if (c01_cpu_file_pipeline(input, output, key, ctr0, buffer_size,
+                                  selected == MODE_OMP) != 0) goto cleanup;
+        result = 0;
+        goto cleanup;
+    }
     inbuf = (uint8_t *)buf_alloc(buffer_size);
     outbuf = (uint8_t *)buf_alloc(buffer_size);
     if (!inbuf || !outbuf) { fprintf(stderr, "Cannot allocate requested buffer\n"); goto cleanup; }

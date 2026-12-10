@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <omp.h>
 
 #ifdef _WIN32
@@ -68,7 +69,7 @@ int main(int argc, char **argv)
     if (csv_path) {
         csv = fopen(csv_path, "w");
         if (!csv) { perror(csv_path); free(input); free(output); free(samples); return 2; }
-        fputs("mode,threads,bytes,runs,median_seconds,gb_per_second\n", csv);
+        fputs("record,run,mode,threads,bytes,seconds,gb_per_second,median_seconds,mean_seconds,stddev_seconds\n", csv);
     }
     printf("CPU kernel benchmark: %zu bytes, %zu runs (no file I/O)\n", bytes, runs);
     puts("mode   threads   median_ms   throughput_GB/s");
@@ -89,12 +90,37 @@ int main(int argc, char **argv)
             if (i != 0) samples[i - 1] = elapsed; /* first call warms EVP/OpenMP */
         }
         {
-            double med = median(samples, runs);
-            double throughput = (double)bytes / med / 1e9;
+            double mean = 0.0, sum_squared = 0.0, stddev;
+            double med, throughput;
             const char *name = mode == 0 ? "serial" : "openmp";
             int threads = mode == 0 ? 1 : omp_get_max_threads();
-            printf("%-6s %7d %10.3f %18.3f\n", name, threads, med * 1e3, throughput);
-            if (csv) fprintf(csv, "%s,%d,%zu,%zu,%.9f,%.6f\n", name, threads, bytes, runs, med, throughput);
+            size_t sample;
+            if (csv) {
+                for (sample = 0; sample < runs; ++sample) {
+                    fprintf(csv, "sample,%zu,%s,%d,%zu,%.9f,%.6f,,,\n",
+                            sample + 1, name, threads, bytes, samples[sample],
+                            (double)bytes / samples[sample] / 1e9);
+                }
+            }
+            med = median(samples, runs);
+            throughput = (double)bytes / med / 1e9;
+            for (sample = 0; sample < runs; ++sample) mean += samples[sample];
+            mean /= (double)runs;
+            if (runs > 1) {
+                for (sample = 0; sample < runs; ++sample) {
+                    double delta = samples[sample] - mean;
+                    sum_squared += delta * delta;
+                }
+                stddev = sqrt(sum_squared / (double)(runs - 1));
+            } else {
+                stddev = 0.0;
+            }
+            printf("%-6s %7d median %10.3f ms, mean %10.3f ms, stddev %10.3f ms, %8.3f GB/s\n",
+                   name, threads, med * 1e3, mean * 1e3, stddev * 1e3, throughput);
+            if (csv) {
+                fprintf(csv, "summary,0,%s,%d,%zu,,%.6f,%.9f,%.9f,%.9f\n",
+                        name, threads, bytes, throughput, med, mean, stddev);
+            }
         }
     }
     if (csv && fclose(csv) != 0) { perror("close CSV"); free(input); free(output); free(samples); return 1; }

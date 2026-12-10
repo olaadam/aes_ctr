@@ -34,8 +34,10 @@ zgodność OpenMP z wariantem serialnym.
 ## Szyfrowanie pliku
 
 Program przyjmuje plik wejściowy, plik wyjściowy, 16-bajtowy klucz AES-128,
-16-bajtowy licznik w postaci hex, rozmiar bufora w bajtach i tryb `serial` lub
-`omp`:
+16-bajtowy licznik w postaci hex, rozmiar bufora w bajtach i tryb `serial`,
+`omp` lub `gpu` (po włączeniu OpenCL). W trybach CPU używa dwóch buforów
+wejściowych: wątek odczytuje następną porcję, gdy główny wątek przetwarza i
+zapisuje poprzednią.
 
 ```powershell
 build\Release\aesctr.exe input.bin encrypted.bin `
@@ -57,13 +59,26 @@ build\Release\aesctr.exe encrypted.bin recovered.bin `
 ## Pomiary CPU i MPI
 
 `bench_cpu.exe` mierzy serialne i OpenMP szyfrowanie bufora w pamięci.
-Skrypt `bench/bench_cpu.ps1` mierzy cały potok plikowy dla różnych plików,
-rozmiarów bufora i liczb wątków. Szczegółowe polecenia są w
+`bench_pipeline_cpu.exe` mierzy cały potok plikowy w C dla różnych wejść,
+rozmiarów bufora i liczb wątków; `bench/bench_cpu.ps1` tylko przekazuje
+konfigurację programu. Szczegółowe polecenia są w
 [`bench/CPU_MPI.md`](bench/CPU_MPI.md).
 
-MPI jest opcjonalne i buduje osobny program `aesctr_mpi`. Rangi dzielą bloki
-pliku, liczą liczniki od globalnego indeksu i zapisują dane na ich pierwotnych
-offsetach. Do pomiarów skalowania służy `bench/bench_mpi.ps1`.
+MPI jest opcjonalne (`-DC01_ENABLE_MPI=ON`). Wspólny program `aesctr` uruchamia
+się przez `mpiexec`, wybierając `--mode mpi`; rangi dzielą bloki pliku, liczą
+liczniki od globalnego indeksu i zapisują dane na pierwotnych offsetach. Tryb
+obliczeń wewnątrz rang domyślnie jest serialny; można wybrać OpenMP przez
+`--cpu-mode omp`:
+
+```powershell
+mpiexec -n 4 .\build-mpi\Release\aesctr.exe input.bin encrypted.bin `
+  --key 000102030405060708090a0b0c0d0e0f `
+  --ctr 00000000000000000000000000000000 `
+  --buf 1048576 --mode mpi
+```
+
+`aesctr_mpi.exe` pozostaje zgodnym wstecznie aliasem. Do pomiarów skalowania
+służy `bench/bench_mpi.ps1`.
 
 ## OpenCL
 
