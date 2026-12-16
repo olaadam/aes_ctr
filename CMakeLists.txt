@@ -85,6 +85,9 @@ if(C01_ENABLE_GPU)
         target_link_libraries(bench_pipeline_gpu PRIVATE Threads::Threads m)
     endif()
 
+    add_executable(bench_transfer bench/bench_transfer.c)
+    target_link_libraries(bench_transfer PRIVATE OpenCL::OpenCL)
+
     if(BUILD_TESTING)
         add_executable(test_gpu tests/test_gpu.c)
         target_link_libraries(test_gpu PRIVATE c01_gpu c01_ctr)

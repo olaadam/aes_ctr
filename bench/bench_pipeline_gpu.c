@@ -104,7 +104,7 @@ static void write_series(FILE *raw, FILE *summary, int64_t bytes, const char *mo
 
 static void usage(void)
 {
-    fprintf(stderr, "Usage: bench_pipeline_gpu <raw.csv> <summary.csv> <runs> <buffers,...> <file> [file ...]\n");
+    fprintf(stderr, "Usage: bench_pipeline_gpu <raw.csv> <summary.csv> <runs> <buffers,...> [file ...]\n");
 }
 
 int main(int argc, char **argv)
@@ -120,7 +120,7 @@ int main(int argc, char **argv)
     char *list, *token;
     int runs, r, f, m;
 
-    if (argc < 6) { usage(); return 2; }
+    if (argc < 5) { usage(); return 2; }
     runs = atoi(argv[3]);
     if (runs < 1 || runs > MAX_RUNS) { usage(); return 2; }
     list = argv[4];
