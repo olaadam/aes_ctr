@@ -14,15 +14,6 @@
 int c01_aesctr_mpi_main(int argc, char **argv);
 #endif
 
-#ifdef _WIN32
-#include <malloc.h>
-static void *buf_alloc(size_t n) { return _aligned_malloc(n, 4096); }
-static void buf_free(void *p) { _aligned_free(p); }
-#else
-static void *buf_alloc(size_t n) { return aligned_alloc(4096, (n + 4095) / 4096 * 4096); }
-static void buf_free(void *p) { free(p); }
-#endif
-
 typedef enum { MODE_SERIAL, MODE_OMP, MODE_GPU } cpu_mode;
 
 static int parse_hex(const char *s, uint8_t *out, size_t n)
@@ -56,18 +47,16 @@ static int parse_size(const char *s, size_t *out)
     return 1;
 }
 
-static int add_blocks(const uint8_t start[16], size_t blocks, uint8_t result[16])
+#ifdef C01_HAVE_GPU
+typedef struct { c01_gpu *gpu; const uint8_t *key; c01_gpu_mem mem; } gpu_chunk_ctx;
+
+static c01_ctr_status gpu_chunk(void *p, const uint8_t counter[16],
+                                const uint8_t *in, uint8_t *out, size_t n)
 {
-    size_t carry = blocks;
-    int i;
-    memcpy(result, start, 16);
-    for (i = 15; i >= 0 && carry; --i) {
-        size_t sum = (size_t)result[i] + (carry & 0xffu);
-        result[i] = (uint8_t)sum;
-        carry = (carry >> 8) + (sum >> 8);
-    }
-    return carry == 0;
+    const gpu_chunk_ctx *c = (const gpu_chunk_ctx *)p;
+    return c01_gpu_aes128_ctr_mem(c->gpu, c->key, counter, 0, in, out, n, 0, c->mem, NULL);
 }
+#endif
 
 static void usage(FILE *f)
 {
@@ -79,13 +68,10 @@ int main(int argc, char **argv)
 {
     const char *input_path, *output_path, *key_hex = NULL, *ctr_hex = NULL;
     const char *mode = NULL, *gpu_mem = "copy";
-    uint8_t key[16], ctr0[16], ctr[16];
-    size_t buffer_size = 0, chunk_capacity;
+    uint8_t key[16], ctr0[16];
+    size_t buffer_size = 0;
     cpu_mode selected;
     FILE *input = NULL, *output = NULL;
-    uint8_t *inbuf = NULL, *outbuf = NULL;
-    size_t n;
-    int counter_exhausted = 0;
     int result = 1;
     int i;
 #ifdef C01_HAVE_MPI
@@ -149,46 +135,19 @@ int main(int argc, char **argv)
     if (selected != MODE_GPU) {
         if (c01_cpu_file_pipeline(input, output, key, ctr0, buffer_size,
                                   selected == MODE_OMP) != 0) goto cleanup;
-        result = 0;
-        goto cleanup;
     }
-    inbuf = (uint8_t *)buf_alloc(buffer_size);
-    outbuf = (uint8_t *)buf_alloc(buffer_size);
-    if (!inbuf || !outbuf) { fprintf(stderr, "Cannot allocate requested buffer\n"); goto cleanup; }
-    chunk_capacity = buffer_size - buffer_size % 16;
-
-    memcpy(ctr, ctr0, sizeof(ctr));
-    while ((n = fread(inbuf, 1, chunk_capacity, input)) != 0) {
-        c01_ctr_status status;
-        if (counter_exhausted) {
-            fprintf(stderr, "CTR counter range exhausted\n"); goto cleanup;
-        }
-        if (selected == MODE_OMP)
-            status = c01_aes128_ctr_transform_omp(key, ctr, inbuf, outbuf, n);
 #ifdef C01_HAVE_GPU
-        else if (selected == MODE_GPU)
-            status = c01_gpu_aes128_ctr_mem(gpu, key, ctr, 0, inbuf, outbuf, n, 0, gpu_mem_mode, NULL);
-#endif
-        else
-            status = c01_aes128_ctr_transform(key, ctr, inbuf, outbuf, n);
-        if (status != C01_CTR_OK) {
-            fprintf(stderr, "CTR processing failed: %s\n", c01_ctr_status_string(status)); goto cleanup;
-        }
-        if (fwrite(outbuf, 1, n, output) != n) { perror("write"); goto cleanup; }
-        /* Full chunks end on a block boundary; only the final chunk can be partial. */
-        if (n == chunk_capacity) {
-            size_t blocks = n / 16 + (n % 16 != 0);
-            uint8_t next[16];
-            counter_exhausted = !add_blocks(ctr, blocks, next);
-            memcpy(ctr, next, sizeof(ctr));
-        }
+    else {
+        gpu_chunk_ctx c;
+        c.gpu = gpu;
+        c.key = key;
+        c.mem = gpu_mem_mode;
+        if (c01_file_pipeline(input, output, ctr0, buffer_size, gpu_chunk, &c) != 0) goto cleanup;
     }
-    if (ferror(input)) { perror("read"); goto cleanup; }
-    if (fflush(output) != 0) { perror("flush"); goto cleanup; }
+#endif
     result = 0;
 
 cleanup:
-    buf_free(inbuf); buf_free(outbuf);
 #ifdef C01_HAVE_GPU
     c01_gpu_destroy(gpu);
 #endif

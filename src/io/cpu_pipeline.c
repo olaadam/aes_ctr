@@ -9,7 +9,10 @@
 #include <string.h>
 
 #ifdef _WIN32
+#include <malloc.h>
 #include <windows.h>
+static void *pipeline_alloc(size_t n) { return _aligned_malloc(n, 4096); }
+static void pipeline_free(void *p) { _aligned_free(p); }
 typedef CRITICAL_SECTION pipeline_mutex;
 typedef CONDITION_VARIABLE pipeline_condition;
 typedef HANDLE pipeline_thread;
@@ -25,6 +28,9 @@ typedef HANDLE pipeline_thread;
 static DWORD WINAPI reader_entry(LPVOID arg);
 #else
 #include <pthread.h>
+#include <stdlib.h>
+static void *pipeline_alloc(size_t n) { return aligned_alloc(4096, (n + 4095) / 4096 * 4096); }
+static void pipeline_free(void *p) { free(p); }
 typedef pthread_mutex_t pipeline_mutex;
 typedef pthread_cond_t pipeline_condition;
 typedef pthread_t pipeline_thread;
@@ -128,9 +134,8 @@ static void join_reader(pipeline_thread thread)
 #endif
 }
 
-int c01_cpu_file_pipeline(FILE *input, FILE *output, const uint8_t key[16],
-                          const uint8_t initial_counter[16], size_t buffer_bytes,
-                          int use_openmp)
+int c01_file_pipeline(FILE *input, FILE *output, const uint8_t initial_counter[16],
+                      size_t buffer_bytes, c01_chunk_fn transform, void *fn_ctx)
 {
     reader_context ctx;
     pipeline_thread thread;
@@ -143,9 +148,9 @@ int c01_cpu_file_pipeline(FILE *input, FILE *output, const uint8_t key[16],
     ctx.input = input;
     ctx.capacity = capacity;
     if (capacity == 0) return 0;
-    ctx.buffers[0] = (uint8_t *)malloc(capacity);
-    ctx.buffers[1] = (uint8_t *)malloc(capacity);
-    outbuf = (uint8_t *)malloc(capacity);
+    ctx.buffers[0] = (uint8_t *)pipeline_alloc(capacity);
+    ctx.buffers[1] = (uint8_t *)pipeline_alloc(capacity);
+    outbuf = (uint8_t *)pipeline_alloc(capacity);
     if (!ctx.buffers[0] || !ctx.buffers[1] || !outbuf) { failed = 1; goto cleanup; }
     if (mutex_init(&ctx.mutex) != 0) { failed = 1; goto cleanup; }
     if (cond_init(&ctx.changed) != 0) { mutex_destroy(&ctx.mutex); failed = 1; goto cleanup; }
@@ -168,9 +173,7 @@ int c01_cpu_file_pipeline(FILE *input, FILE *output, const uint8_t key[16],
         if (exhausted) { fprintf(stderr, "CTR counter range exhausted\n"); failed = 1; break; }
 
         {
-            c01_ctr_status status = use_openmp
-                ? c01_aes128_ctr_transform_omp(key, counter, ctx.buffers[slot], outbuf, amount)
-                : c01_aes128_ctr_transform(key, counter, ctx.buffers[slot], outbuf, amount);
+            c01_ctr_status status = transform(fn_ctx, counter, ctx.buffers[slot], outbuf, amount);
             if (status != C01_CTR_OK) {
                 fprintf(stderr, "CTR processing failed: %s\n", c01_ctr_status_string(status));
                 failed = 1;
@@ -207,6 +210,26 @@ cleanup:
         join_reader(thread);
     }
     if (sync_ready) { cond_destroy(&ctx.changed); mutex_destroy(&ctx.mutex); }
-    free(ctx.buffers[0]); free(ctx.buffers[1]); free(outbuf);
+    pipeline_free(ctx.buffers[0]); pipeline_free(ctx.buffers[1]); pipeline_free(outbuf);
     return failed ? 1 : 0;
+}
+
+typedef struct { const uint8_t *key; int use_openmp; } cpu_chunk_ctx;
+
+static c01_ctr_status cpu_chunk(void *p, const uint8_t counter[16],
+                                const uint8_t *in, uint8_t *out, size_t n)
+{
+    const cpu_chunk_ctx *c = (const cpu_chunk_ctx *)p;
+    return c->use_openmp ? c01_aes128_ctr_transform_omp(c->key, counter, in, out, n)
+                         : c01_aes128_ctr_transform(c->key, counter, in, out, n);
+}
+
+int c01_cpu_file_pipeline(FILE *input, FILE *output, const uint8_t key[16],
+                          const uint8_t initial_counter[16], size_t buffer_bytes,
+                          int use_openmp)
+{
+    cpu_chunk_ctx c;
+    c.key = key;
+    c.use_openmp = use_openmp;
+    return c01_file_pipeline(input, output, initial_counter, buffer_bytes, cpu_chunk, &c);
 }
