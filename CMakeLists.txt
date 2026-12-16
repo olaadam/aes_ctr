@@ -78,6 +78,13 @@ if(C01_ENABLE_GPU)
     add_executable(bench_gpu bench/bench_gpu.c)
     target_link_libraries(bench_gpu PRIVATE c01_gpu c01_ctr)
 
+    add_executable(bench_pipeline_gpu bench/bench_pipeline_gpu.c src/io/cpu_pipeline.c)
+    target_include_directories(bench_pipeline_gpu PRIVATE src/io)
+    target_link_libraries(bench_pipeline_gpu PRIVATE c01_gpu c01_ctr)
+    if(NOT WIN32)
+        target_link_libraries(bench_pipeline_gpu PRIVATE Threads::Threads m)
+    endif()
+
     if(BUILD_TESTING)
         add_executable(test_gpu tests/test_gpu.c)
         target_link_libraries(test_gpu PRIVATE c01_gpu c01_ctr)
