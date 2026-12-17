@@ -53,7 +53,6 @@ c01_ctr_status c01_aes128_ctr_transform_omp(
     const unsigned char *input, unsigned char *output, size_t length)
 {
     size_t blocks;
-    int64_t block, omp_block_count;
     int failed = 0;
 
     if (key == NULL || initial_counter == NULL ||
@@ -61,37 +60,44 @@ c01_ctr_status c01_aes128_ctr_transform_omp(
         return C01_CTR_INVALID_ARGUMENT;
     blocks = length / C01_AES_BLOCK_SIZE + (length % C01_AES_BLOCK_SIZE != 0);
     if (!counter_range_fits(initial_counter, blocks)) return C01_CTR_COUNTER_OVERFLOW;
-    if (blocks > (size_t)INT64_MAX) return C01_CTR_INVALID_ARGUMENT;
-    omp_block_count = (int64_t)blocks;
     if (length == 0) return C01_CTR_OK;
 
     #pragma omp parallel reduction(|:failed)
     {
-        EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
-        int local_failed = ctx == NULL;
-        if (!local_failed && EVP_EncryptInit_ex(ctx, EVP_aes_128_ecb(), NULL, key, NULL) != 1)
-            local_failed = 1;
-        if (!local_failed && EVP_CIPHER_CTX_set_padding(ctx, 0) != 1) local_failed = 1;
+        int thread = omp_get_thread_num();
+        int thread_count = omp_get_num_threads();
+        size_t first = blocks * (size_t)thread / (size_t)thread_count;
+        size_t last = blocks * (size_t)(thread + 1) / (size_t)thread_count;
 
-        #pragma omp for schedule(static)
-        for (block = 0; block < omp_block_count; ++block) {
-            unsigned char ctr[16], stream[EVP_MAX_BLOCK_LENGTH];
-            int written = 0;
-            size_t block_index = (size_t)block;
-            size_t offset = block_index * C01_AES_BLOCK_SIZE;
-            size_t count = length - offset < C01_AES_BLOCK_SIZE
-                               ? length - offset : C01_AES_BLOCK_SIZE;
-            size_t i;
-            if (local_failed) continue;
-            counter_at(initial_counter, block_index, ctr);
-            if (EVP_EncryptUpdate(ctx, stream, &written, ctr, 16) != 1 || written != 16) {
-                local_failed = 1;
-                continue;
+        if (first < last) {
+            unsigned char ctr[C01_AES_BLOCK_SIZE];
+            size_t offset = first * C01_AES_BLOCK_SIZE;
+            size_t end = last * C01_AES_BLOCK_SIZE;
+            size_t chunk_limit;
+
+            if (end > length) end = length;
+            counter_at(initial_counter, first, ctr);
+            chunk_limit = (size_t)INT_MAX;
+            /* Keep every chunk block-aligned except the final input fragment. */
+            chunk_limit -= chunk_limit % C01_AES_BLOCK_SIZE;
+
+            while (offset < end) {
+                size_t remaining = end - offset;
+                size_t chunk = remaining > chunk_limit ? chunk_limit : remaining;
+                c01_ctr_status status = c01_aes128_ctr_transform(
+                    key, ctr, input + offset, output + offset, chunk);
+
+                if (status != C01_CTR_OK) {
+                    failed |= 1;
+                    break;
+                }
+                offset += chunk;
+                if (offset < end) {
+                    size_t consumed_blocks = chunk / C01_AES_BLOCK_SIZE;
+                    counter_at(ctr, consumed_blocks, ctr);
+                }
             }
-            for (i = 0; i < count; ++i) output[offset + i] = input[offset + i] ^ stream[i];
         }
-        failed |= local_failed;
-        EVP_CIPHER_CTX_free(ctx);
     }
     return failed ? C01_CTR_CRYPTO_ERROR : C01_CTR_OK;
 }
